@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from fastapi_users import models, schemas
 from fastapi_users.authentication import AuthenticationBackend, Authenticator, Strategy
+from fastapi_users.concurrency import ConsumedTokenRegistry
 from fastapi_users.exceptions import UserAlreadyExists
 from fastapi_users.jwt import SecretType, decode_jwt, generate_jwt
 from fastapi_users.manager import BaseUserManager, UserManagerDependency
@@ -17,6 +18,15 @@ from fastapi_users.router.common import ErrorCode, ErrorModel
 STATE_TOKEN_AUDIENCE = "fastapi-users:oauth-state"
 CSRF_TOKEN_KEY = "csrftoken"
 CSRF_TOKEN_COOKIE_NAME = "fastapiusersoauthcsrf"
+STATE_TOKEN_LIFETIME_SECONDS = 3600
+
+#: State tokens are single-use: a state identifier can only complete one
+#: callback, so captured or replayed states cannot be used to authenticate.
+_consumed_state_tokens = ConsumedTokenRegistry(STATE_TOKEN_LIFETIME_SECONDS)
+
+
+class _AlreadyUsedStateTokenError(jwt.InvalidTokenError):
+    pass
 
 
 class OAuth2AuthorizeResponse(BaseModel):
@@ -27,7 +37,17 @@ def generate_state_token(
     data: dict[str, str], secret: SecretType, lifetime_seconds: int = 3600
 ) -> str:
     data["aud"] = STATE_TOKEN_AUDIENCE
+    data["jti"] = secrets.token_urlsafe(32)
     return generate_jwt(data, secret, lifetime_seconds)
+
+
+async def _decode_state_token(state: str, state_secret: SecretType) -> dict[str, str]:
+    """Decode an OAuth state token and ensure it is presented only once."""
+    state_data = decode_jwt(state, state_secret, [STATE_TOKEN_AUDIENCE])
+    state_jti = state_data.get("jti")
+    if state_jti is None or not await _consumed_state_tokens.consume(state_jti):
+        raise _AlreadyUsedStateTokenError()
+    return state_data
 
 
 def generate_csrf_token() -> str:
@@ -147,16 +167,16 @@ def get_oauth_router(
         token, state = access_token_state
 
         try:
-            state_data = decode_jwt(state, state_secret, [STATE_TOKEN_AUDIENCE])
-        except jwt.DecodeError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ErrorCode.ACCESS_TOKEN_DECODE_ERROR,
-            )
+            state_data = await _decode_state_token(state, state_secret)
         except jwt.ExpiredSignatureError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=ErrorCode.ACCESS_TOKEN_ALREADY_EXPIRED,
+            )
+        except jwt.PyJWTError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ErrorCode.ACCESS_TOKEN_DECODE_ERROR,
             )
 
         cookie_csrf_token = request.cookies.get(csrf_token_cookie_name)
@@ -331,16 +351,16 @@ def get_oauth_associate_router(
         token, state = access_token_state
 
         try:
-            state_data = decode_jwt(state, state_secret, [STATE_TOKEN_AUDIENCE])
-        except jwt.DecodeError:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ErrorCode.ACCESS_TOKEN_DECODE_ERROR,
-            )
+            state_data = await _decode_state_token(state, state_secret)
         except jwt.ExpiredSignatureError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=ErrorCode.ACCESS_TOKEN_ALREADY_EXPIRED,
+            )
+        except jwt.PyJWTError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ErrorCode.ACCESS_TOKEN_DECODE_ERROR,
             )
 
         cookie_csrf_token = request.cookies.get(csrf_token_cookie_name)

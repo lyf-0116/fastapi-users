@@ -45,6 +45,12 @@ class AuthenticationBackend(Generic[models.UP, models.ID]):
         token = await strategy.write_token(user)
         return await self.transport.get_login_response(token)
 
+    async def rotate(
+        self, strategy: Strategy[models.UP, models.ID], user: models.UP, token: str
+    ) -> Response:
+        new_token = await strategy.rotate_token(token, user)
+        return await self.transport.get_login_response(new_token)
+
     async def logout(
         self, strategy: Strategy[models.UP, models.ID], user: models.UP, token: str
     ) -> Response:

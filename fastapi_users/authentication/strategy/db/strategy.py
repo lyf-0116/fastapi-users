@@ -45,6 +45,10 @@ class DatabaseStrategy(
         access_token = await self.database.create(access_token_dict)
         return access_token.token
 
+    async def rotate_token(self, token: str, user: models.UP) -> str:
+        await self.destroy_token(token, user)
+        return await self.write_token(user)
+
     async def destroy_token(self, token: str, user: models.UP) -> None:
         access_token = await self.database.get_by_token(token)
         if access_token is not None:

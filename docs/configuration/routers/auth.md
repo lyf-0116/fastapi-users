@@ -1,6 +1,6 @@
 # Auth router
 
-The auth router will generate `/login` and `/logout` routes for a given [authentication backend](../authentication/index.md).
+The auth router will generate `/login`, `/logout` and `/refresh` routes for a given [authentication backend](../authentication/index.md). The `/refresh` route rotates the access token: the presented token is destroyed before a new one is issued. It is supported by the database and Redis strategies; the JWT strategy can't invalidate a token before expiration and returns a `400 Bad Request` on refresh.
 
 Check the [routes usage](../../usage/routes.md) to learn how to use them.
 

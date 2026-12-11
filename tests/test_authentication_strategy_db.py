@@ -147,3 +147,21 @@ async def test_destroy_token(
     await database_strategy.destroy_token("TOKEN", user)
 
     assert await access_token_database.get_by_token("TOKEN") is None
+
+
+@pytest.mark.authentication
+@pytest.mark.asyncio
+async def test_rotate_token(
+    database_strategy: DatabaseStrategy[UserModel, IDType, AccessTokenModel],
+    access_token_database: AccessTokenDatabaseMock,
+    user: UserModel,
+):
+    await access_token_database.create({"token": "OLD_TOKEN", "user_id": user.id})
+
+    new_token = await database_strategy.rotate_token("OLD_TOKEN", user)
+
+    assert new_token != "OLD_TOKEN"
+    assert await access_token_database.get_by_token("OLD_TOKEN") is None
+    new_access_token = await access_token_database.get_by_token(new_token)
+    assert new_access_token is not None
+    assert new_access_token.user_id == user.id

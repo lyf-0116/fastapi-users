@@ -526,6 +526,9 @@ class MockStrategy(Strategy[UserModel, IDType]):
     async def write_token(self, user: UserModel) -> str:
         return str(user.id)
 
+    async def rotate_token(self, token: str, user: UserModel) -> str:
+        return await self.write_token(user)
+
     async def destroy_token(self, token: str, user: UserModel) -> None:
         return None
 

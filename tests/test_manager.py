@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from collections.abc import Callable
 
@@ -19,11 +20,66 @@ from fastapi_users.jwt import decode_jwt, generate_jwt
 from fastapi_users.manager import IntegerIDMixin
 from tests.conftest import (
     UserCreate,
+    UserManager,
     UserManagerMock,
+    UserManagerOAuth,
     UserModel,
     UserOAuthModel,
     UserUpdate,
 )
+
+
+class ConcurrentUserDatabase:
+    """In-memory user database whose get_by_email can be delayed."""
+
+    def __init__(self) -> None:
+        self.users: dict[str, UserModel] = {}
+        self.created = 0
+
+    async def get(self, id):
+        return self.users.get(str(id))
+
+    async def get_by_email(self, email: str):
+        await asyncio.sleep(0.02)
+        return self.users.get(email.lower())
+
+    async def create(self, create_dict: dict) -> UserModel:
+        email = create_dict["email"].lower()
+        self.created += 1
+        user = UserModel(**create_dict)
+        self.users[email] = user
+        return user
+
+
+class ConcurrentOAuthUserDatabase(ConcurrentUserDatabase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.oauth_users: dict[tuple[str, str], UserOAuthModel] = {}
+
+    async def create(self, create_dict: dict) -> UserOAuthModel:
+        email = create_dict["email"].lower()
+        self.created += 1
+        user = UserOAuthModel(**create_dict)
+        self.users[email] = user
+        return user
+
+    async def get_by_oauth_account(self, oauth: str, account_id: str):
+        await asyncio.sleep(0.02)
+        return self.oauth_users.get((oauth, account_id))
+
+    async def add_oauth_account(self, user, create_dict: dict):
+        from tests.conftest import OAuthAccountModel
+
+        account = OAuthAccountModel(**create_dict)
+        user.oauth_accounts.append(account)
+        self.oauth_users[(account.oauth_name, account.account_id)] = user
+        self.users[user.email.lower()] = user
+        return user
+
+    async def update_oauth_account(self, user, oauth_account, update_dict: dict):
+        for field, value in update_dict.items():
+            setattr(oauth_account, field, value)
+        return user
 
 
 @pytest.fixture
@@ -172,6 +228,48 @@ class TestCreateUser:
 
 @pytest.mark.asyncio
 @pytest.mark.manager
+class TestConcurrentCreate:
+    async def test_concurrent_same_email_creates_one_user(
+        self,
+        make_user_manager,
+    ):
+        user_manager = make_user_manager(UserManager, ConcurrentUserDatabase())
+        user_create = UserCreate(email="lancelot@camelot.bt", password="guinevere")
+
+        results = await asyncio.gather(
+            user_manager.create(user_create),
+            user_manager.create(user_create),
+            return_exceptions=True,
+        )
+
+        created = [result for result in results if not isinstance(result, Exception)]
+        errors = [result for result in results if isinstance(result, Exception)]
+        assert len(created) == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], UserAlreadyExists)
+        assert user_manager.user_db.created == 1
+
+    async def test_concurrent_different_emails_create_two_users(
+        self,
+        make_user_manager,
+    ):
+        user_manager = make_user_manager(UserManager, ConcurrentUserDatabase())
+
+        results = await asyncio.gather(
+            user_manager.create(
+                UserCreate(email="lancelot@camelot.bt", password="guinevere")
+            ),
+            user_manager.create(
+                UserCreate(email="percival@camelot.bt", password="angharad")
+            ),
+        )
+
+        assert len(results) == 2
+        assert user_manager.user_db.created == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.manager
 class TestOAuthCallback:
     async def test_existing_user_with_oauth(
         self,
@@ -262,6 +360,29 @@ class TestOAuthCallback:
         assert user.is_verified is True
 
         assert user_manager_oauth.on_after_register.called is True
+
+    async def test_concurrent_callback_creates_one_user(
+        self,
+        make_user_manager,
+    ):
+        user_manager = make_user_manager(
+            UserManagerOAuth, ConcurrentOAuthUserDatabase()
+        )
+
+        results = await asyncio.gather(
+            user_manager.oauth_callback(
+                "service1", "TOKEN", "new_user_oauth1", "galahad@camelot.bt", None
+            ),
+            user_manager.oauth_callback(
+                "service1", "TOKEN", "new_user_oauth1", "galahad@camelot.bt", None
+            ),
+            return_exceptions=True,
+        )
+
+        created = [r for r in results if not isinstance(r, Exception)]
+        assert len(created) == 2
+        assert user_manager.user_db.created == 1
+        assert created[0].id == created[1].id
 
 
 @pytest.mark.asyncio
@@ -558,6 +679,53 @@ class TestResetPassword:
         assert user_manager.on_after_reset_password.called is True
         actual_user = user_manager.on_after_reset_password.call_args[0][0]
         assert actual_user.id == user.id
+
+    async def test_token_generated_by_forgot_password_is_single_use(
+        self,
+        user: UserModel,
+        user_manager: UserManagerMock[UserModel],
+        mocker: MockerFixture,
+    ):
+        mocker.patch.object(
+            user_manager.password_helper,
+            "verify_and_update",
+            return_value=(True, None),
+        )
+        await user_manager.forgot_password(user)
+        token = user_manager.on_after_forgot_password.call_args[0][1]
+
+        await user_manager.reset_password(token, "holygrail")
+
+        with pytest.raises(InvalidResetPasswordToken):
+            await user_manager.reset_password(token, "holygrail")
+        assert user_manager._update.call_count == 1
+
+    async def test_concurrent_reset_with_same_token_succeeds_once(
+        self,
+        user: UserModel,
+        user_manager: UserManagerMock[UserModel],
+        mocker: MockerFixture,
+    ):
+        mocker.patch.object(
+            user_manager.password_helper,
+            "verify_and_update",
+            return_value=(True, None),
+        )
+        await user_manager.forgot_password(user)
+        token = user_manager.on_after_forgot_password.call_args[0][1]
+
+        results = await asyncio.gather(
+            user_manager.reset_password(token, "holygrail"),
+            user_manager.reset_password(token, "holygrail"),
+            return_exceptions=True,
+        )
+
+        successes = [r for r in results if not isinstance(r, Exception)]
+        errors = [r for r in results if isinstance(r, Exception)]
+        assert len(successes) == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidResetPasswordToken)
+        assert user_manager._update.call_count == 1
 
 
 @pytest.mark.asyncio

@@ -120,3 +120,17 @@ async def test_destroy_token(
     await redis_strategy.destroy_token("TOKEN", user)
 
     assert await redis.get(f"{redis_strategy.key_prefix}TOKEN") is None
+
+
+@pytest.mark.authentication
+@pytest.mark.asyncio
+async def test_rotate_token(
+    redis_strategy: RedisStrategy[UserModel, IDType], redis: RedisMock, user
+):
+    await redis.set(f"{redis_strategy.key_prefix}OLD_TOKEN", str(user.id))
+
+    new_token = await redis_strategy.rotate_token("OLD_TOKEN", user)
+
+    assert new_token != "OLD_TOKEN"
+    assert await redis.get(f"{redis_strategy.key_prefix}OLD_TOKEN") is None
+    assert await redis.get(f"{redis_strategy.key_prefix}{new_token}") == str(user.id)

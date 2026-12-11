@@ -1,3 +1,4 @@
+import secrets
 import uuid
 from typing import Any, Generic
 
@@ -6,6 +7,7 @@ from fastapi import Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 
 from fastapi_users import exceptions, models, schemas
+from fastapi_users.concurrency import ConsumedTokenRegistry, KeyedLock
 from fastapi_users.db import BaseUserDatabase
 from fastapi_users.jwt import SecretType, decode_jwt, generate_jwt
 from fastapi_users.password import PasswordHelper, PasswordHelperProtocol
@@ -39,6 +41,19 @@ class BaseUserManager(Generic[models.UP, models.ID]):
 
     user_db: BaseUserDatabase[models.UP, models.ID]
     password_helper: PasswordHelperProtocol
+
+    #: Per-key locks serializing concurrent operations sharing the same key.
+    _keyed_lock = KeyedLock()
+    #: Identifiers of the reset password tokens already consumed.
+    _consumed_reset_tokens: ConsumedTokenRegistry | None = None
+
+    @classmethod
+    def _get_consumed_reset_tokens(cls) -> ConsumedTokenRegistry:
+        if cls._consumed_reset_tokens is None:
+            cls._consumed_reset_tokens = ConsumedTokenRegistry(
+                cls.reset_password_token_lifetime_seconds
+            )
+        return cls._consumed_reset_tokens
 
     def __init__(
         self,
@@ -126,25 +141,26 @@ class BaseUserManager(Generic[models.UP, models.ID]):
         :raises UserAlreadyExists: A user already exists with the same e-mail.
         :return: A new user of type models.UP.
         """
-        await self.validate_password(user_create.password, user_create)
+        async with self._keyed_lock(("create", user_create.email.lower())):
+            await self.validate_password(user_create.password, user_create)
 
-        existing_user = await self.user_db.get_by_email(user_create.email)
-        if existing_user is not None:
-            raise exceptions.UserAlreadyExists()
+            existing_user = await self.user_db.get_by_email(user_create.email)
+            if existing_user is not None:
+                raise exceptions.UserAlreadyExists()
 
-        user_dict = (
-            user_create.create_update_dict()
-            if safe
-            else user_create.create_update_dict_superuser()
-        )
-        password = user_dict.pop("password")
-        user_dict["hashed_password"] = self.password_helper.hash(password)
+            user_dict = (
+                user_create.create_update_dict()
+                if safe
+                else user_create.create_update_dict_superuser()
+            )
+            password = user_dict.pop("password")
+            user_dict["hashed_password"] = self.password_helper.hash(password)
 
-        created_user = await self.user_db.create(user_dict)
+            created_user = await self.user_db.create(user_dict)
 
-        await self.on_after_register(created_user, request)
+            await self.on_after_register(created_user, request)
 
-        return created_user
+            return created_user
 
     async def oauth_callback(
         self: "BaseUserManager[models.UOAP, models.ID]",
@@ -197,38 +213,44 @@ class BaseUserManager(Generic[models.UP, models.ID]):
             "refresh_token": refresh_token,
         }
 
-        try:
-            user = await self.get_by_oauth_account(oauth_name, account_id)
-        except exceptions.UserNotExists:
+        lock_key = ("oauth", oauth_name, account_id, account_email.lower())
+        async with self._keyed_lock(lock_key):
             try:
-                # Associate account
-                user = await self.get_by_email(account_email)
-                if not associate_by_email:
-                    raise exceptions.UserAlreadyExists()
-                user = await self.user_db.add_oauth_account(user, oauth_account_dict)
+                user = await self.get_by_oauth_account(oauth_name, account_id)
             except exceptions.UserNotExists:
-                # Create account
-                password = self.password_helper.generate()
-                user_dict = {
-                    "email": account_email,
-                    "hashed_password": self.password_helper.hash(password),
-                    "is_verified": is_verified_by_default,
-                }
-                user = await self.user_db.create(user_dict)
-                user = await self.user_db.add_oauth_account(user, oauth_account_dict)
-                await self.on_after_register(user, request)
-        else:
-            # Update oauth
-            for existing_oauth_account in user.oauth_accounts:
-                if (
-                    existing_oauth_account.account_id == account_id
-                    and existing_oauth_account.oauth_name == oauth_name
-                ):
-                    user = await self.user_db.update_oauth_account(
-                        user, existing_oauth_account, oauth_account_dict
+                try:
+                    # Associate account
+                    user = await self.get_by_email(account_email)
+                    if not associate_by_email:
+                        raise exceptions.UserAlreadyExists()
+                    user = await self.user_db.add_oauth_account(
+                        user, oauth_account_dict
                     )
+                except exceptions.UserNotExists:
+                    # Create account
+                    password = self.password_helper.generate()
+                    user_dict = {
+                        "email": account_email,
+                        "hashed_password": self.password_helper.hash(password),
+                        "is_verified": is_verified_by_default,
+                    }
+                    user = await self.user_db.create(user_dict)
+                    user = await self.user_db.add_oauth_account(
+                        user, oauth_account_dict
+                    )
+                    await self.on_after_register(user, request)
+            else:
+                # Update oauth
+                for existing_oauth_account in user.oauth_accounts:
+                    if (
+                        existing_oauth_account.account_id == account_id
+                        and existing_oauth_account.oauth_name == oauth_name
+                    ):
+                        user = await self.user_db.update_oauth_account(
+                            user, existing_oauth_account, oauth_account_dict
+                        )
 
-        return user
+            return user
 
     async def oauth_associate_callback(
         self: "BaseUserManager[models.UOAP, models.ID]",
@@ -373,6 +395,7 @@ class BaseUserManager(Generic[models.UP, models.ID]):
 
         token_data = {
             "sub": str(user.id),
+            "jti": secrets.token_urlsafe(32),
             "password_fgpt": self.password_helper.hash(user.hashed_password),
             "aud": self.reset_password_token_audience,
         }
@@ -412,6 +435,7 @@ class BaseUserManager(Generic[models.UP, models.ID]):
         try:
             user_id = data["sub"]
             password_fingerprint = data["password_fgpt"]
+            token_jti = data.get("jti")
         except KeyError:
             raise exceptions.InvalidResetPasswordToken()
 
@@ -420,22 +444,32 @@ class BaseUserManager(Generic[models.UP, models.ID]):
         except exceptions.InvalidID:
             raise exceptions.InvalidResetPasswordToken()
 
-        user = await self.get(parsed_id)
+        async with self._keyed_lock(("reset-password", str(parsed_id))):
+            # A reset token is single-use: the second presentation of the same
+            # token must fail even if the first reset did not change the
+            # password hash.
+            if (
+                token_jti is not None
+                and not await self._get_consumed_reset_tokens().consume(token_jti)
+            ):
+                raise exceptions.InvalidResetPasswordToken()
 
-        valid_password_fingerprint, _ = self.password_helper.verify_and_update(
-            user.hashed_password, password_fingerprint
-        )
-        if not valid_password_fingerprint:
-            raise exceptions.InvalidResetPasswordToken()
+            user = await self.get(parsed_id)
 
-        if not user.is_active:
-            raise exceptions.UserInactive()
+            valid_password_fingerprint, _ = self.password_helper.verify_and_update(
+                user.hashed_password, password_fingerprint
+            )
+            if not valid_password_fingerprint:
+                raise exceptions.InvalidResetPasswordToken()
 
-        updated_user = await self._update(user, {"password": password})
+            if not user.is_active:
+                raise exceptions.UserInactive()
 
-        await self.on_after_reset_password(user, request)
+            updated_user = await self._update(user, {"password": password})
 
-        return updated_user
+            await self.on_after_reset_password(user, request)
+
+            return updated_user
 
     async def update(
         self,

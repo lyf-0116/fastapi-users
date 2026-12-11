@@ -4,6 +4,9 @@ from fastapi_users.authentication.strategy import (
     JWTStrategy,
     StrategyDestroyNotSupportedError,
 )
+from fastapi_users.authentication.strategy.jwt import (
+    JWTStrategyRotateNotSupportedError,
+)
 from fastapi_users.jwt import SecretType, decode_jwt, generate_jwt
 from tests.conftest import IDType, UserModel
 
@@ -157,3 +160,13 @@ async def test_write_token(jwt_strategy: JWTStrategy[UserModel, IDType], user):
 async def test_destroy_token(jwt_strategy: JWTStrategy[UserModel, IDType], user):
     with pytest.raises(StrategyDestroyNotSupportedError):
         await jwt_strategy.destroy_token("TOKEN", user)
+
+
+@pytest.mark.parametrize("jwt_strategy", ["HS256"], indirect=True)
+@pytest.mark.authentication
+@pytest.mark.asyncio
+async def test_rotate_token_not_supported(
+    jwt_strategy: JWTStrategy[UserModel, IDType], user
+):
+    with pytest.raises(JWTStrategyRotateNotSupportedError):
+        await jwt_strategy.rotate_token("TOKEN", user)

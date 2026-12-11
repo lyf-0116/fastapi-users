@@ -252,6 +252,43 @@ class TestCallback:
 
         assert user_manager_oauth.on_after_login.called is True
 
+    async def test_state_token_cannot_be_replayed(
+        self,
+        async_method_mocker: AsyncMethodMocker,
+        test_app_client: httpx.AsyncClient,
+        oauth_client: BaseOAuth2,
+        user_oauth: UserOAuthModel,
+        user_manager_oauth: UserManagerMock,
+        access_token: str,
+    ):
+        state_jwt = generate_state_token({"csrftoken": "CSRFTOKEN"}, JWT_SECRET)
+        async_method_mocker(
+            oauth_client, "get_access_token", return_value=access_token
+        )
+        async_method_mocker(
+            oauth_client, "get_id_email", return_value=("user_oauth1", user_oauth.email)
+        )
+        oauth_callback_mock = async_method_mocker(
+            user_manager_oauth, "oauth_callback", return_value=user_oauth
+        )
+
+        test_app_client.cookies.set("fastapiusersoauthcsrf", "CSRFTOKEN")
+        first_response = await test_app_client.get(
+            "/oauth/callback",
+            params={"code": "CODE", "state": state_jwt},
+        )
+        assert first_response.status_code == status.HTTP_200_OK
+
+        second_response = await test_app_client.get(
+            "/oauth/callback",
+            params={"code": "CODE", "state": state_jwt},
+        )
+        assert second_response.status_code == status.HTTP_400_BAD_REQUEST
+        data = cast(dict[str, Any], second_response.json())
+        assert data["detail"] == ErrorCode.ACCESS_TOKEN_DECODE_ERROR
+
+        oauth_callback_mock.assert_called_once()
+
     async def test_inactive_user(
         self,
         async_method_mocker: AsyncMethodMocker,

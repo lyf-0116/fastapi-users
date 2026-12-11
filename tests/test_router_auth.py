@@ -228,6 +228,38 @@ class TestLogout:
         assert response.status_code == status.HTTP_200_OK
 
 
+@pytest.mark.router
+@pytest.mark.parametrize("path", ["/mock/refresh", "/mock-bis/refresh"])
+@pytest.mark.asyncio
+class TestRefresh:
+    async def test_missing_token(
+        self,
+        path,
+        test_app_client: tuple[httpx.AsyncClient, bool],
+    ):
+        client, _ = test_app_client
+        response = await client.post(path)
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    async def test_refresh_returns_new_token(
+        self,
+        mocker,
+        path,
+        test_app_client: tuple[httpx.AsyncClient, bool],
+        user: UserModel,
+    ):
+        client, requires_verification = test_app_client
+        response = await client.post(
+            path, headers={"Authorization": f"Bearer {user.id}"}
+        )
+        if requires_verification:
+            assert response.status_code == status.HTTP_403_FORBIDDEN
+        else:
+            assert response.status_code == status.HTTP_200_OK
+            data = cast(dict[str, Any], response.json())
+            assert data == {"access_token": str(user.id), "token_type": "bearer"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.router
 async def test_route_names(app_factory, mock_authentication):
@@ -237,3 +269,6 @@ async def test_route_names(app_factory, mock_authentication):
 
     logout_route_name = f"auth:{mock_authentication.name}.logout"
     assert app.url_path_for(logout_route_name) == "/mock/logout"
+
+    refresh_route_name = f"auth:{mock_authentication.name}.refresh"
+    assert app.url_path_for(refresh_route_name) == "/mock/refresh"

@@ -3,6 +3,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 
 from fastapi_users import models
 from fastapi_users.authentication import AuthenticationBackend, Authenticator, Strategy
+from fastapi_users.authentication.strategy import StrategyDestroyNotSupportedError
 from fastapi_users.manager import BaseUserManager, UserManagerDependency
 from fastapi_users.openapi import OpenAPIResponseType
 from fastapi_users.router.common import ErrorCode, ErrorModel
@@ -86,5 +87,31 @@ def get_auth_router(
     ):
         user, token = user_token
         return await backend.logout(strategy, user, token)
+
+    @router.post(
+        "/refresh",
+        name=f"auth:{backend.name}.refresh",
+        responses={
+            status.HTTP_401_UNAUTHORIZED: {
+                "description": "Missing token or inactive user."
+            },
+            status.HTTP_400_BAD_REQUEST: {
+                "description": "The backend does not support token rotation."
+            },
+            **backend.transport.get_openapi_login_responses_success(),
+        },
+    )
+    async def refresh(
+        user_token: tuple[models.UP, str] = Depends(get_current_user_token),
+        strategy: Strategy[models.UP, models.ID] = Depends(backend.get_strategy),
+    ):
+        user, token = user_token
+        try:
+            return await backend.rotate(strategy, user, token)
+        except StrategyDestroyNotSupportedError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Token rotation is not supported by this authentication backend.",
+            )
 
     return router

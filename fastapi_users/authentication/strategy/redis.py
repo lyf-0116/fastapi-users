@@ -43,5 +43,11 @@ class RedisStrategy(Strategy[models.UP, models.ID], Generic[models.UP, models.ID
         )
         return token
 
+    async def rotate_token(self, token: str, user: models.UP) -> str:
+        # The old key is removed before the new one is written, so the old
+        # token stops resolving to a user immediately.
+        await self.redis.delete(f"{self.key_prefix}{token}")
+        return await self.write_token(user)
+
     async def destroy_token(self, token: str, user: models.UP) -> None:
         await self.redis.delete(f"{self.key_prefix}{token}")

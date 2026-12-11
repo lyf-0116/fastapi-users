@@ -17,6 +17,12 @@ class JWTStrategyDestroyNotSupportedError(StrategyDestroyNotSupportedError):
         super().__init__(message)
 
 
+class JWTStrategyRotateNotSupportedError(StrategyDestroyNotSupportedError):
+    def __init__(self) -> None:
+        message = "A JWT can't be rotated: it's valid until it expires."
+        super().__init__(message)
+
+
 class JWTStrategy(Strategy[models.UP, models.ID], Generic[models.UP, models.ID]):
     def __init__(
         self,
@@ -67,6 +73,9 @@ class JWTStrategy(Strategy[models.UP, models.ID], Generic[models.UP, models.ID])
         return generate_jwt(
             data, self.encode_key, self.lifetime_seconds, algorithm=self.algorithm
         )
+
+    async def rotate_token(self, token: str, user: models.UP) -> str:
+        raise JWTStrategyRotateNotSupportedError()
 
     async def destroy_token(self, token: str, user: models.UP) -> None:
         raise JWTStrategyDestroyNotSupportedError()

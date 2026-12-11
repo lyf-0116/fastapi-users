@@ -150,6 +150,30 @@ class TestResetPassword:
         response = await test_app_client.post("/reset-password", json=json)
         assert response.status_code == status.HTTP_200_OK
 
+    async def test_token_used_twice_returns_bad_request(
+        self,
+        test_app_client: httpx.AsyncClient,
+        user_manager: UserManagerMock,
+    ):
+        calls = 0
+
+        async def reset_password_side_effect(token, password, request=None):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise InvalidResetPasswordToken()
+
+        user_manager.reset_password.side_effect = reset_password_side_effect
+        json = {"token": "foo", "password": "guinevere"}
+
+        first_response = await test_app_client.post("/reset-password", json=json)
+        assert first_response.status_code == status.HTTP_200_OK
+
+        second_response = await test_app_client.post("/reset-password", json=json)
+        assert second_response.status_code == status.HTTP_400_BAD_REQUEST
+        data = cast(dict[str, Any], second_response.json())
+        assert data["detail"] == ErrorCode.RESET_PASSWORD_BAD_TOKEN
+
 
 @pytest.mark.asyncio
 async def test_forgot_password_namespace(get_user_manager):

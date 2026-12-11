@@ -45,6 +45,18 @@ Logout the authenticated user against the method named `name`. Check the corresp
 !!! success "`204 No content`"
     The logout process was successful.
 
+### `POST /refresh`
+
+Rotate the access token of the authenticated user against the method named `name`. The token presented in the request is invalidated immediately before a fresh one is issued in the same response shape as `/login`.
+
+Token rotation is only supported by backends storing tokens server-side (database and Redis strategies). Stateless JWT backends can't invalidate a token before its natural expiration and answer with `400 Bad Request`.
+
+!!! fail "`401 Unauthorized`"
+    Missing token or inactive user.
+
+!!! fail "`400 Bad Request`"
+    The authentication backend does not support token rotation.
+
 ## Register router
 
 ### `POST /register`
